@@ -43,6 +43,19 @@ jobs:
       - name: Test PR body assembly
         run: bash actions/drupal-security-update/test-pr-body.sh
 
+  drupal-security-update-hotfix-branch:
+    name: drupal-security-update hotfix branch resolution
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v7
+        with:
+          # This test executes shell blocks it reads out of action.yml, so
+          # leave no token in .git/config for that code to find.
+          persist-credentials: false
+      - name: Test tag selection, hotfix naming, reuse and on-demand creation
+        run: bash actions/drupal-security-update/test-hotfix-branch.sh
+
   ci-autofix-notify:
     name: ci-autofix token split and Slack mention
     runs-on: ubuntu-latest

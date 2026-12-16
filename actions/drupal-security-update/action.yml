@@ -19,9 +19,38 @@ inputs:
     required: false
     default: '.'
   base_branch:
-    description: 'Base branch for the PR'
+    description: >-
+      Base branch for the PR. Ignored when create_hotfix_branch is 'true'; the
+      action then targets the next hotfix branch instead.
     required: false
     default: 'main'
+  create_hotfix_branch:
+    description: >-
+      If 'true', target the next hotfix branch instead of base_branch. The
+      action finds the latest release tag (see release_tag_pattern), checks
+      out that release's code, and runs the audit and update against it. The
+      hotfix branch (e.g. "hotfix/2027.2.1" after tag "2027.2.0") is reused
+      if it already exists, and otherwise created from the tag, but only when
+      there is an update to open a PR for: never on a dry run, never when
+      nothing is vulnerable, never when the update changed nothing. The
+      branch is created with github_token; see the README for why that token
+      decides whether the branch's CI runs.
+    required: false
+    default: 'false'
+  hotfix_branch_prefix:
+    description: 'Prefix for the hotfix branch name, used when create_hotfix_branch is true'
+    required: false
+    default: 'hotfix/'
+  release_tag_pattern:
+    description: >-
+      Extended regular expression (bash =~) that a production release tag
+      must match, used when create_hotfix_branch is true. It must have three
+      capture groups, the numeric parts of the version: the hotfix branch is
+      named from them as "<prefix><1>.<2>.<3 + 1>". The highest matching
+      version wins. The default matches Shared Services CalVer tags
+      (YYYY.N.P) and nothing else, so "2027.2.0-rc1" is ignored.
+    required: false
+    default: '^(20[0-9][0-9])\.([0-9]+)\.([0-9]+)$'
   dry_run:
     description: 'If true, check for vulnerabilities but do not create PR'
     required: false
@@ -87,10 +116,132 @@ outputs:
   superseded_pr:
     description: 'PR number(s) that were superseded (comma-separated if multiple)'
     value: ${{ steps.existing-pr.outputs.superseded_prs }}
+  base_branch_used:
+    description: 'Branch the PR targets: base_branch, or the hotfix branch when create_hotfix_branch is true'
+    value: ${{ steps.resolve-base.outputs.base_branch }}
+  release_tag:
+    description: 'Release tag the hotfix branch is cut from (empty unless create_hotfix_branch is true)'
+    value: ${{ steps.resolve-base.outputs.release_tag }}
+  hotfix_branch_created:
+    description: "'true' if this run created the hotfix branch, 'false' if it reused one or created none"
+    value: ${{ steps.hotfix-branch.outputs.created || 'false' }}
 
 runs:
   using: 'composite'
   steps:
+    # Read-only: decides the PR base and, for a hotfix, checks out the code
+    # the update must be made against. It creates nothing on the remote; the
+    # hotfix-branch step below does that once there is an update to ship.
+    - name: Resolve PR base branch
+      id: resolve-base
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      env:
+        # Inputs reach the script through the environment, never interpolated
+        # into it, so a caller-supplied value cannot alter the script.
+        CREATE_HOTFIX_BRANCH: ${{ inputs.create_hotfix_branch }}
+        GH_TOKEN: ${{ inputs.github_token }}
+        BASE_BRANCH: ${{ inputs.base_branch }}
+        HOTFIX_BRANCH_PREFIX: ${{ inputs.hotfix_branch_prefix }}
+        RELEASE_TAG_PATTERN: ${{ inputs.release_tag_pattern }}
+      run: |
+        set -euo pipefail
+
+        if [ "${CREATE_HOTFIX_BRANCH}" != "true" ]; then
+          {
+            echo "base_branch=${BASE_BRANCH}"
+            echo "release_tag="
+            echo "needs_create=false"
+          } >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # Reach origin with whatever the checkout left (an SSH key, or a
+        # persisted token), and fall back to github_token only when the server
+        # asks for credentials, e.g. after persist-credentials: false. The
+        # helper reads the token from the environment, never the command line.
+        export GIT_TERMINAL_PROMPT=0
+        gitRemote() {
+          # shellcheck disable=SC2016 # expanded by the helper, at run time
+          git -c credential.helper= \
+            -c 'credential.helper=!f() { test "$1" = get && echo username=x-access-token && echo "password=${GH_TOKEN}"; }; f' \
+            "$@"
+        }
+
+        # Every tag on the remote, with annotated tags peeled to their commit.
+        # ls-remote prints an annotated tag twice: "<tag object> refs/tags/X"
+        # and "<commit> refs/tags/X^{}". Keep the commit.
+        if ! remoteTags="$(gitRemote ls-remote --tags origin)"; then
+          echo "::error::Could not list tags on origin. create_hotfix_branch needs the repository checked out with credentials that can read it."
+          exit 1
+        fi
+        tagList="$(printf '%s\n' "$remoteTags" | awk '
+          NF == 2 {
+            name = $2; sub(/^refs\/tags\//, "", name)
+            if (name ~ /\^\{\}$/) { sub(/\^\{\}$/, "", name); peeled[name] = $1 }
+            else if (!(name in sha)) { sha[name] = $1 }
+          }
+          END { for (n in sha) print n, ((n in peeled) ? peeled[n] : sha[n]) }
+        ')"
+
+        # Highest version among the tags that match, compared numerically.
+        best=""; bestSha=""; bestA=-1; bestB=-1; bestC=-1
+        while read -r name sha; do
+          [ -n "${name:-}" ] || continue
+          if [[ "$name" =~ $RELEASE_TAG_PATTERN ]] && [ "${#BASH_REMATCH[@]}" -ge 4 ]; then
+            a="${BASH_REMATCH[1]}"; b="${BASH_REMATCH[2]}"; c="${BASH_REMATCH[3]}"
+            [[ "$a$b$c" =~ ^[0-9]+$ ]] || continue
+            a=$((10#$a)); b=$((10#$b)); c=$((10#$c))
+            if (( a > bestA || (a == bestA && (b > bestB || (b == bestB && c > bestC))) )); then
+              best="$name"; bestSha="$sha"; bestA=$a; bestB=$b; bestC=$c
+            fi
+          fi
+        done <<<"$tagList"
+        if [ -z "$best" ]; then
+          echo "::error::create_hotfix_branch is on but no tag on origin matches release_tag_pattern '${RELEASE_TAG_PATTERN}' (it needs three numeric capture groups). Not falling back to base_branch: fix the pattern or tag the production release."
+          exit 1
+        fi
+
+        hotfixBranch="${HOTFIX_BRANCH_PREFIX}${bestA}.${bestB}.$((bestC + 1))"
+        if ! git check-ref-format --branch "$hotfixBranch" >/dev/null 2>&1; then
+          echo "::error::'${hotfixBranch}' is not a valid branch name; check hotfix_branch_prefix."
+          exit 1
+        fi
+
+        # Reuse the hotfix branch if someone (or an earlier run) already made
+        # it, so this update lands on top of any hotfix already in progress.
+        existing="$(gitRemote ls-remote --heads origin "refs/heads/${hotfixBranch}" | awk '{print $1}')"
+        if [ -n "$existing" ]; then
+          targetSha="$existing"
+          needsCreate=false
+          echo "::notice::Hotfix branch ${hotfixBranch} exists; the security update will target it."
+        else
+          targetSha="$bestSha"
+          needsCreate=true
+          echo "::notice::Latest release tag is ${best}; a security update will target ${hotfixBranch}, created from that tag only if there is an update to ship."
+        fi
+
+        # Check out the release's code so the audit and the update describe
+        # what is in production, not whatever branch the caller checked out.
+        if ! git cat-file -e "${targetSha}^{commit}" 2>/dev/null; then
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            gitRemote fetch --no-tags --depth=1 origin "$targetSha"
+          else
+            gitRemote fetch --no-tags origin "$targetSha"
+          fi
+        fi
+        git checkout --detach "$targetSha"
+        # Keep submodules that the caller already initialised on the release's
+        # pointers. Uninitialised ones stay that way.
+        gitRemote submodule update --recursive
+
+        {
+          echo "base_branch=${hotfixBranch}"
+          echo "release_tag=${best}"
+          echo "target_sha=${targetSha}"
+          echo "needs_create=${needsCreate}"
+        } >> "$GITHUB_OUTPUT"
+
     - name: Install dependencies
       shell: bash
       working-directory: ${{ inputs.working_directory }}
@@ -289,14 +440,80 @@ runs:
         } >> $GITHUB_OUTPUT
         rm -f "$commitMsg"
 
+    # Create the hotfix branch only now, when there is an update to ship, so
+    # no hotfix branch (and no CI environment for it) exists until one is
+    # needed. Created through the API with github_token rather than git push:
+    # the checkout's own credentials may be an SSH key or the default token,
+    # and the token that creates the branch decides whether its workflows run.
+    - name: Create hotfix branch
+      if: steps.audit.outputs.has_vulnerabilities == 'true' && inputs.dry_run != 'true' && inputs.create_hotfix_branch == 'true'
+      id: hotfix-branch
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        HOTFIX_BRANCH: ${{ steps.resolve-base.outputs.base_branch }}
+        TARGET_SHA: ${{ steps.resolve-base.outputs.target_sha }}
+        NEEDS_CREATE: ${{ steps.resolve-base.outputs.needs_create }}
+        RELEASE_TAG: ${{ steps.resolve-base.outputs.release_tag }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "$(git status --porcelain)" ]; then
+          echo "::notice::The update changed nothing, so ${HOTFIX_BRANCH} is not created."
+          {
+            echo "created=false"
+            echo "ready=false"
+          } >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        created=false
+        if [ "$NEEDS_CREATE" = "true" ]; then
+          resp="$(mktemp)"
+          payload="$(jq -nc --arg ref "refs/heads/${HOTFIX_BRANCH}" --arg sha "$TARGET_SHA" '{ref: $ref, sha: $sha}')"
+          code="$(curl -sS -o "$resp" -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}/git/refs" \
+            -d "$payload")"
+          if [ "$code" = "201" ]; then
+            created=true
+            echo "::notice::Created ${HOTFIX_BRANCH} from ${RELEASE_TAG}."
+          elif [ "$code" = "422" ] && grep -qi 'already exists' "$resp"; then
+            # Created between the resolve step and now. Use it as it is.
+            echo "::warning::${HOTFIX_BRANCH} was created by someone else during this run; the PR targets it as it now stands."
+          else
+            echo "::error::Could not create ${HOTFIX_BRANCH} (HTTP ${code}). github_token needs contents: write."
+            cat "$resp"
+            rm -f "$resp"
+            exit 1
+          fi
+          rm -f "$resp"
+        fi
+
+        # HEAD stays detached on purpose. create-pull-request then treats the
+        # working base as a commit: it fetches the hotfix branch from origin,
+        # checks it out and cherry-picks the update onto it. A local branch
+        # named like the base would instead make it reset to
+        # origin/<branch>, a remote-tracking ref this run never fetched.
+        {
+          echo "created=${created}"
+          echo "ready=true"
+        } >> "$GITHUB_OUTPUT"
+
     - name: Create Pull Request
-      if: steps.audit.outputs.has_vulnerabilities == 'true' && inputs.dry_run != 'true'
+      # With create_hotfix_branch, only once the hotfix branch exists on
+      # origin: when the update changed nothing it is never created, and a PR
+      # against a missing base would fail rather than report "no changes".
+      if: steps.audit.outputs.has_vulnerabilities == 'true' && inputs.dry_run != 'true' && (inputs.create_hotfix_branch != 'true' || steps.hotfix-branch.outputs.ready == 'true')
       id: create-pr
       uses: peter-evans/create-pull-request@v7
       with:
         token: ${{ inputs.github_token }}
         branch: ${{ steps.prepare-pr.outputs.branch_name }}
-        base: ${{ inputs.base_branch }}
+        base: ${{ steps.resolve-base.outputs.base_branch }}
         title: ${{ steps.prepare-pr.outputs.pr_title }}
         body: ${{ steps.prepare-pr.outputs.pr_body }}
         commit-message: ${{ steps.prepare-pr.outputs.commit_message }}
@@ -309,6 +526,10 @@ runs:
       if: steps.create-pr.outputs.pull-request-url != '' && inputs.deduplicate_prs == 'true' && inputs.pr_label != ''
       id: existing-pr
       uses: actions/github-script@v7
+      env:
+        # The resolved base (base_branch, or the hotfix branch), read from the
+        # environment rather than interpolated into the script.
+        PR_BASE_BRANCH: ${{ steps.resolve-base.outputs.base_branch }}
       with:
         github-token: ${{ inputs.github_token }}
         script: |
@@ -317,7 +538,7 @@ runs:
             owner: context.repo.owner,
             repo: context.repo.repo,
             state: 'open',
-            base: '${{ inputs.base_branch }}',
+            base: process.env.PR_BASE_BRANCH,
             per_page: 100
           });
 
