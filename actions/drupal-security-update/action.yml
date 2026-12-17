@@ -27,8 +27,9 @@ inputs:
   create_hotfix_branch:
     description: >-
       If 'true', target the next hotfix branch instead of base_branch. The
-      action finds the latest release tag (see release_tag_pattern), checks
-      out that release's code, and runs the audit and update against it. The
+      action finds the release in production: the release tag on the tip of
+      production_branch, or, when that branch doesn't exist, the latest
+      release tag (see release_tag_pattern). It checks out that release's code, and runs the audit and update against it. The
       hotfix branch (e.g. "hotfix/2027.2.1" after tag "2027.2.0") is reused
       if it already exists, and otherwise created from the tag, but only when
       there is an update to open a PR for: never on a dry run, never when
@@ -37,6 +38,16 @@ inputs:
       decides whether the branch's CI runs.
     required: false
     default: 'false'
+  production_branch:
+    description: >-
+      Branch that holds exactly what production runs, fast-forwarded to each
+      release tag at go-live (the Shared Services convention). Used when
+      create_hotfix_branch is true: the hotfix is named from the release tag
+      on its tip, and an untagged tip is an error. When the branch doesn't
+      exist on origin, the latest release tag is used instead. Set to '' to
+      always use the latest tag.
+    required: false
+    default: 'production'
   hotfix_branch_prefix:
     description: 'Prefix for the hotfix branch name, used when create_hotfix_branch is true'
     required: false
@@ -144,6 +155,7 @@ runs:
         BASE_BRANCH: ${{ inputs.base_branch }}
         HOTFIX_BRANCH_PREFIX: ${{ inputs.hotfix_branch_prefix }}
         RELEASE_TAG_PATTERN: ${{ inputs.release_tag_pattern }}
+        PRODUCTION_BRANCH: ${{ inputs.production_branch }}
       run: |
         set -euo pipefail
 
@@ -184,10 +196,26 @@ runs:
           END { for (n in sha) print n, ((n in peeled) ? peeled[n] : sha[n]) }
         ')"
 
+        # What production runs: the tip of production_branch when it exists.
+        # Then only tags on that commit count, so a tag made anywhere else
+        # can't redirect the hotfix. Without the branch, every tag counts.
+        prodSha=""
+        if [ -n "${PRODUCTION_BRANCH}" ]; then
+          if ! git check-ref-format --branch "$PRODUCTION_BRANCH" >/dev/null 2>&1; then
+            echo "::error::'${PRODUCTION_BRANCH}' is not a valid branch name; check production_branch."
+            exit 1
+          fi
+          prodSha="$(gitRemote ls-remote --heads origin "refs/heads/${PRODUCTION_BRANCH}" | awk '{print $1}')"
+          if [ -z "$prodSha" ]; then
+            echo "::notice::No ${PRODUCTION_BRANCH} branch on origin; using the latest release tag instead."
+          fi
+        fi
+
         # Highest version among the tags that match, compared numerically.
         best=""; bestSha=""; bestA=-1; bestB=-1; bestC=-1
         while read -r name sha; do
           [ -n "${name:-}" ] || continue
+          [ -z "$prodSha" ] || [ "$sha" = "$prodSha" ] || continue
           if [[ "$name" =~ $RELEASE_TAG_PATTERN ]] && [ "${#BASH_REMATCH[@]}" -ge 4 ]; then
             a="${BASH_REMATCH[1]}"; b="${BASH_REMATCH[2]}"; c="${BASH_REMATCH[3]}"
             [[ "$a$b$c" =~ ^[0-9]+$ ]] || continue
@@ -197,6 +225,10 @@ runs:
             fi
           fi
         done <<<"$tagList"
+        if [ -z "$best" ] && [ -n "$prodSha" ]; then
+          echo "::error::${PRODUCTION_BRANCH} (${prodSha:0:12}) has no tag matching release_tag_pattern '${RELEASE_TAG_PATTERN}', so the release in production is unknown. Check the last production promotion: it tags the release, then fast-forwards ${PRODUCTION_BRANCH}."
+          exit 1
+        fi
         if [ -z "$best" ]; then
           echo "::error::create_hotfix_branch is on but no tag on origin matches release_tag_pattern '${RELEASE_TAG_PATTERN}' (it needs three numeric capture groups). Not falling back to base_branch: fix the pattern or tag the production release."
           exit 1
@@ -238,6 +270,7 @@ runs:
         {
           echo "base_branch=${hotfixBranch}"
           echo "release_tag=${best}"
+          echo "release_source=${prodSha:+${PRODUCTION_BRANCH}}"
           echo "target_sha=${targetSha}"
           echo "needs_create=${needsCreate}"
         } >> "$GITHUB_OUTPUT"

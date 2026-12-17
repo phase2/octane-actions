@@ -87,7 +87,7 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 seed="${work}/seed"
 git init -q -b main "$seed"
 commit() { echo "$1" >"${seed}/file.txt"; git -C "$seed" add file.txt; git -C "$seed" commit -q -m "$1"; git -C "$seed" rev-parse HEAD; }
-commit 'release 2027.9.3' >/dev/null;  git -C "$seed" tag 2027.9.3
+sha93="$(commit 'release 2027.9.3')";  git -C "$seed" tag 2027.9.3
 sha10="$(commit 'release 2027.10.0')"; git -C "$seed" tag -a -m 'prod' 2027.10.0
 commit 'release candidate' >/dev/null; git -C "$seed" tag 2027.11.0-rc1
 commit 'legacy' >/dev/null;           git -C "$seed" tag release-v2.110.0-1e2cb8980
@@ -99,14 +99,14 @@ fresh_clone() {
   git clone -q "${work}/origin.git" "${work}/clone"
 }
 
-# run_resolve <create_hotfix_branch> [pattern] : runs the resolve step in the clone.
+# run_resolve <create_hotfix_branch> [pattern] [production_branch] : runs the resolve step in the clone.
 run_resolve() {
   OUT="${work}/out"; : >"$OUT"
   (
     cd "${work}/clone" || exit 1
     GITHUB_OUTPUT="$OUT" CREATE_HOTFIX_BRANCH="$1" BASE_BRANCH=main \
       HOTFIX_BRANCH_PREFIX="hotfix/" RELEASE_TAG_PATTERN="${2:-$defaultPattern}" \
-      bash "${work}/resolve.sh"
+      PRODUCTION_BRANCH="${3-production}" bash "${work}/resolve.sh"
   ) >"${work}/stdout" 2>&1
 }
 out() { sed -n "s/^$1=//p" "$OUT" | tail -1; }
@@ -215,6 +215,31 @@ echo "9. Create step: the API refuses, so the step fails"
 fresh_clone; git -C "${work}/clone" checkout -q --detach "$sha10"
 echo 'updated lock' >"${work}/clone/file.txt"
 if run_create true 403; then fail "step should fail on HTTP 403"; else pass "step fails on HTTP 403"; fi
+
+# ---------------------------------------------------------------------------
+# production_branch: the release tag on its tip wins over a newer tag.
+# ---------------------------------------------------------------------------
+echo "10. production branch exists: the tag on its tip names the hotfix"
+git -C "$seed" push -q "${work}/origin.git" "${sha93}:refs/heads/production"
+fresh_clone
+if run_resolve true; then pass "step succeeds"; else fail "step failed: $(cat "${work}/stdout")"; fi
+check "release tag is production's, not the newest tag" "$(out release_tag)" "2027.9.3"
+check "hotfix branch name" "$(out base_branch)" "hotfix/2027.9.4"
+check "target is production's tip" "$(out target_sha)" "$sha93"
+check "release_source" "$(out release_source)" "production"
+check "production's code checked out" "$(git -C "${work}/clone" rev-parse HEAD)" "$sha93"
+
+echo "11. production_branch '': the latest tag is used even though production exists"
+fresh_clone
+if run_resolve true "$defaultPattern" ""; then pass "step succeeds"; else fail "step failed: $(cat "${work}/stdout")"; fi
+check "latest tag" "$(out release_tag)" "2027.10.0"
+check "release_source" "$(out release_source)" ""
+
+echo "12. production's tip has no release tag: the step fails"
+git -C "$seed" push -q -f "${work}/origin.git" "${mainSha}:refs/heads/production"
+fresh_clone
+if run_resolve true; then fail "step should fail"; else pass "step fails"; fi
+check "no base_branch written" "$(out base_branch)" ""
 
 echo
 if [ "$failures" -gt 0 ]; then

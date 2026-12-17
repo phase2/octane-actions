@@ -13,7 +13,7 @@ Automatically update Drupal Composer dependencies with security vulnerabilities 
 - Creates a PR with detailed description of changes
 - Optionally deduplicates PRs by closing stale security update PRs before creating a new one (defaults to deduplication)
 - Optionally sends Slack notification that an update is available
-- Optionally targets the next hotfix branch, creating it from the latest release tag only when there is an update to ship
+- Optionally targets the next hotfix branch, creating it from the release in production (the `production` branch, or the latest release tag) only when there is an update to ship
 
 ## Usage
 
@@ -62,6 +62,7 @@ jobs:
 | `base_branch` | Base branch for the PR. Ignored when `create_hotfix_branch` is `true`. | No | `main` |
 | `create_hotfix_branch` | If `true`, target the next hotfix branch instead of `base_branch`, creating it on demand. See [Example: Security fixes on the next hotfix branch](#example-security-fixes-on-the-next-hotfix-branch). | No | `false` |
 | `hotfix_branch_prefix` | Prefix for the hotfix branch name | No | `hotfix/` |
+| `production_branch` | Branch that holds exactly what production runs. With `create_hotfix_branch`, the hotfix is named from the release tag on its tip; when it doesn't exist, the latest release tag is used. `''` always uses the latest tag | No | `production` |
 | `release_tag_pattern` | Bash regular expression a production release tag must match, with three capture groups for the numeric version parts | No | `^(20[0-9][0-9])\.([0-9]+)\.([0-9]+)$` |
 | `dry_run` | Check for vulnerabilities without creating PR | No | `false` |
 | `branch_prefix` | Prefix for the created branch name | No | `issue/` |
@@ -174,9 +175,15 @@ it can ship without waiting for the next planned release, and no hotfix branch
 
 What the action does:
 
-1. Lists the tags on `origin` and picks the highest version matching
-   `release_tag_pattern` (numeric comparison, so `2027.10.0` beats `2027.9.3`;
-   with the default pattern, `2027.11.0-rc1` is not a release and is ignored).
+1. Finds the release in production. When `production_branch` (default
+   `production`) exists on `origin`, it is the release tag on that branch's
+   tip: the Shared Services convention keeps `production` at exactly what
+   production runs, fast-forwarded to each release tag at go-live, so a tag
+   made anywhere else can't redirect the hotfix. An untagged tip fails the
+   step. Without the branch, it is the highest version among the tags that
+   match `release_tag_pattern` (numeric comparison, so `2027.10.0` beats
+   `2027.9.3`; with the default pattern, `2027.11.0-rc1` is not a release and
+   is ignored).
 2. Names the hotfix branch from it: tag `2027.2.0` gives `hotfix/2027.2.1`,
    and tag `2027.2.1` (a hotfix already shipped) gives `hotfix/2027.2.2`. This
    follows the Shared Services release naming (`release/2027.2.0` deployed and
@@ -189,7 +196,7 @@ What the action does:
    changed files: creates the hotfix branch from the tag (if it did not
    exist), then opens the PR against it.
 
-If no tag matches `release_tag_pattern`, the step fails rather than falling
+If no tag matches `release_tag_pattern` (or none is on `production`'s tip), the step fails rather than falling
 back to `base_branch`. A project that opted in wants its security fixes on a
 hotfix; a missing or misnamed tag is a configuration problem to fix, not a
 reason to send the fix to the next planned release unannounced.
@@ -268,7 +275,7 @@ Needs only `bash` and `ruby`. No network, no credentials, no side effects
 outside a temp directory.
 
 `actions/drupal-security-update/test-hotfix-branch.sh` covers
-`create_hotfix_branch`: tag selection and version ordering, annotated tags,
+`create_hotfix_branch`: the release tag on `production`'s tip (and the failure when it has none), tag selection and version ordering without the branch, annotated tags,
 the hotfix branch name, reuse of an existing branch, the failure when no tag
 matches, and creating the branch only when the update changed files (the API
 call is stubbed). It runs both steps' `run:` blocks against a scratch `origin`
